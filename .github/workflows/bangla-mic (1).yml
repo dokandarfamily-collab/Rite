@@ -1,0 +1,291 @@
+name: Build Bangla Mic APK
+on: workflow_dispatch
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get whisper.cpp
+        run: git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set language to Bangla
+        working-directory: whisper.cpp/examples/whisper.android
+        run: |
+          JNI=lib/src/main/jni/whisper/jni.c
+          sed -i 's/params.language = "en";/params.language = "bn";/' $JNI
+          grep -q 'params.language = "bn";' $JNI
+
+      - name: Add floating mic service
+        working-directory: whisper.cpp/examples/whisper.android/app/src/main
+        run: |
+          mkdir -p java/com/whispercppdemo res/xml
+          mkdir -p res/drawable
+          cat > res/drawable/jelly_icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:pathData="M54,6a48,48 0 1,1 -0.1,0z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient android:type="linear" android:startX="20" android:startY="10" android:endX="90" android:endY="100"
+                          android:startColor="#5EF2FF" android:centerColor="#7B4DFF" android:endColor="#D6249F"/>
+                  </aapt:attr>
+              </path>
+              <path android:fillColor="#66FFFFFF" android:pathData="M54,11c18,0 32,9 32,19s-14,13 -32,13s-32,-3 -32,-13s14,-19 32,-19z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M54,28a10,10 0 0,1 10,10v18a10,10 0 0,1 -20,0v-18a10,10 0 0,1 10,-10z"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round"
+                  android:pathData="M34,54a20,20 0 0,0 40,0M54,74v10M43,85h22"/>
+          </vector>
+          EOF
+          cat > res/xml/mic_service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowsChanged|typeWindowStateChanged|typeViewFocused"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="100" />
+          EOF
+          cat > java/com/whispercppdemo/MicService.kt <<'EOF'
+          package com.whispercppdemo
+
+          import android.Manifest
+          import android.accessibilityservice.AccessibilityService
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.pm.PackageManager
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.view.accessibility.AccessibilityWindowInfo
+                    import android.widget.Toast
+          import com.whispercpp.whisper.WhisperContext
+          import kotlinx.coroutines.*
+
+          class MicService : AccessibilityService() {
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+              private var bubble: JellyMic? = null
+              private var model: WhisperContext? = null
+              @Volatile private var recording = false
+              private var busy = false
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) = update()
+              override fun onInterrupt() {}
+
+              private fun update() {
+                  val ime = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                  if (ime == null) {
+                      if (!busy) hide()
+                      return
+                  }
+                  val r = Rect()
+                  ime.getBoundsInScreen(r)
+                  show(r.top)
+              }
+
+              private fun show(keyboardTop: Int) {
+                  val size = (68 * resources.displayMetrics.density).toInt()
+                  val p = WindowManager.LayoutParams(size, size,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT)
+                  p.gravity = Gravity.TOP or Gravity.END
+                  p.y = keyboardTop - size
+                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val old = bubble
+                  if (old != null) {
+                      wm.updateViewLayout(old, p)
+                      return
+                  }
+                  val v = JellyMic(this)
+                  v.setOnClickListener { tap() }
+                  wm.addView(v, p)
+                  bubble = v
+              }
+
+              private fun hide() {
+                  bubble?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
+                  bubble = null
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun tap() {
+                  if (recording) {
+                      recording = false
+                      return
+                  }
+                  if (busy) return
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      toast("অ্যাপের Settings থেকে মাইকের অনুমতি দিন")
+                      return
+                  }
+                  busy = true
+                  recording = true
+                  bubble?.state = 1
+                  scope.launch {
+                      try {
+                          val audio = withContext(Dispatchers.IO) { record() }
+                          bubble?.state = 2
+                          val m = model ?: withContext(Dispatchers.IO) {
+                              WhisperContext.createContextFromAsset(assets, "models/ggml-small.bin")
+                          }.also { model = it }
+                          insert(m.transcribeData(audio, false).trim())
+                      } catch (e: Exception) {
+                          toast("সমস্যা: " + e.message)
+                      } finally {
+                          recording = false
+                          busy = false
+                          bubble?.state = 0
+                          update()
+                      }
+                  }
+              }
+
+              private fun record(): FloatArray {
+                  val rate = 16000
+                  val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                  val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
+                      AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 4)
+                  val out = ArrayList<Float>()
+                  val buf = ShortArray(1600)
+                  try {
+                      rec.startRecording()
+                      while (recording && out.size < rate * 30) {
+                          val n = rec.read(buf, 0, buf.size)
+                          if (n <= 0) break
+                          for (i in 0 until n) out.add(buf[i] / 32768f)
+                      }
+                  } finally {
+                      rec.release()
+                  }
+                  return out.toFloatArray()
+              }
+
+              private fun insert(said: String) {
+                  if (said.isEmpty()) return
+                  val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                  if (node != null && node.isPassword) return
+                  if (node != null) {
+                      val old = if (node.isShowingHintText) "" else node.text?.toString() ?: ""
+                      var a = node.textSelectionStart
+                      var b = node.textSelectionEnd
+                      if (a < 0 || b < 0 || a > old.length || b > old.length) {
+                          a = old.length
+                          b = old.length
+                      }
+                      val start = minOf(a, b)
+                      val args = Bundle()
+                      args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                          old.substring(0, start) + said + old.substring(maxOf(a, b)))
+                      if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                          val sel = Bundle()
+                          sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start + said.length)
+                          sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, start + said.length)
+                          node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
+                          return
+                      }
+                  }
+                  (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                      .setPrimaryClip(ClipData.newPlainText("voice", said))
+                  toast("লেখা কপি হয়েছে, পেস্ট করুন")
+              }
+
+              override fun onDestroy() {
+                  recording = false
+                  hide()
+                  scope.cancel()
+                  super.onDestroy()
+              }
+          }
+
+          class JellyMic(context: android.content.Context) : android.view.View(context) {
+              var state = 0
+                  set(v) { field = v; invalidate() }
+              private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+
+              override fun onDraw(c: android.graphics.Canvas) {
+                  val u = width / 100f
+                  c.scale(u, u)
+                  val colors = when (state) {
+                      1 -> intArrayOf(0xFFFF9A9E.toInt(), 0xFFFF2D55.toInt(), 0xFF8E0038.toInt())
+                      2 -> intArrayOf(0xFFFFF27A.toInt(), 0xFFFF9500.toInt(), 0xFF9C3D00.toInt())
+                      else -> intArrayOf(0xFF5EF2FF.toInt(), 0xFF7B4DFF.toInt(), 0xFFD6249F.toInt())
+                  }
+                  p.style = android.graphics.Paint.Style.FILL
+                  p.shader = android.graphics.RadialGradient(50f, 57f, 45f, 0x88000000.toInt(), 0,
+                      android.graphics.Shader.TileMode.CLAMP)
+                  c.drawCircle(50f, 55f, 45f, p)
+                  p.shader = android.graphics.RadialGradient(36f, 30f, 68f, colors, null,
+                      android.graphics.Shader.TileMode.CLAMP)
+                  c.drawCircle(50f, 48f, 42f, p)
+                  p.shader = android.graphics.LinearGradient(0f, 9f, 0f, 42f, 0xDDFFFFFF.toInt(), 0x00FFFFFF,
+                      android.graphics.Shader.TileMode.CLAMP)
+                  c.drawOval(22f, 9f, 78f, 42f, p)
+                  p.shader = null
+                  p.color = -1
+                  when (state) {
+                      1 -> c.drawRoundRect(36f, 34f, 64f, 62f, 7f, 7f, p)
+                      2 -> for (x in 0..2) c.drawCircle(32f + x * 18f, 49f, 6f, p)
+                      else -> {
+                          c.drawRoundRect(41f, 24f, 59f, 56f, 9f, 9f, p)
+                          p.style = android.graphics.Paint.Style.STROKE
+                          p.strokeWidth = 5f
+                          p.strokeCap = android.graphics.Paint.Cap.ROUND
+                          c.drawArc(32f, 30f, 68f, 66f, 0f, 180f, false, p)
+                          c.drawLine(50f, 66f, 50f, 74f, p)
+                          c.drawLine(40f, 75f, 60f, 75f, p)
+                      }
+                  }
+              }
+          }
+          EOF
+          python3 - <<'EOF'
+          p = 'AndroidManifest.xml'
+          s = open(p).read()
+          svc = '''<service android:name="com.whispercppdemo.MicService" android:label="কথা লিখন"
+              android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">
+              <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+              <meta-data android:name="android.accessibilityservice" android:resource="@xml/mic_service"/>
+          </service>
+          </application>'''
+          import re
+          s, n = re.subn(r'android:(icon|roundIcon)="[^"]*"', r'android:\1="@drawable/jelly_icon"', s)
+          assert n > 0
+          s, n = re.subn(r'android:label="[^"]*"', 'android:label="কথা লিখন"', s)
+          assert n > 0
+          assert '</application>' in s
+          open(p, 'w').write(s.replace('</application>', svc))
+          EOF
+
+      - name: Add model
+        working-directory: whisper.cpp/examples/whisper.android/app/src/main
+        run: |
+          mkdir -p assets/models assets/samples
+          curl -fL --retry 3 -o assets/models/ggml-small.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
+          cp "$GITHUB_WORKSPACE/whisper.cpp/samples/jfk.wav" assets/samples/
+
+      - name: Build and sign APK
+        working-directory: whisper.cpp/examples/whisper.android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=test
+          $BT/zipalign -f 4 "$APK" "$GITHUB_WORKSPACE/aligned.apk"
+          $BT/apksigner sign --ks k.jks --ks-pass pass:android --out "$GITHUB_WORKSPACE/bangla-mic.apk" "$GITHUB_WORKSPACE/aligned.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bangla-mic-apk
+          path: bangla-mic.apk
